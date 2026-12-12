@@ -2,10 +2,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h" /* IWYU pragma: keep */
+#include "freertos/semphr.h"
+#include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 
 #include "driver/gpio.h"
@@ -15,6 +18,9 @@
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h" /* IWYU pragma: keep */
+
+#include "kws_engine.h"
+#include "rgb_led.h"
 
 /* ---------------------------------------------------------
    HARDWARE PIN CONFIGURATION (INMP441)
@@ -38,14 +44,14 @@
 #define DECIMATION_FACTOR       3
 #define CAPTURE_SAMPLE_RATE     (OUTPUT_SAMPLE_RATE * DECIMATION_FACTOR)
 
-/* Must be an exact multiple of DECIMATION_FACTOR (3). */
+/* Must be an exact multiple of DECIMATION_FACTOR (3). 384 @ 48kHz = 128 @ 16kHz (8 ms). */
 #define CAPTURE_CHUNK_SAMPLES   384
 #define OUTPUT_CHUNK_SAMPLES    (CAPTURE_CHUNK_SAMPLES / DECIMATION_FACTOR)
 
 #define RECORD_SECONDS          10
 #define TOTAL_SAMPLES           (OUTPUT_SAMPLE_RATE * RECORD_SECONDS)
 
-/* 1.0 s warmup lets the INMP441 internal reference settle and primes IIR states. */
+/* 1.0 s warmup at boot lets the INMP441 settle and primes IIR filter states. */
 #define WARMUP_CAPTURE_SAMPLES  CAPTURE_SAMPLE_RATE
 
 /* Pre-gain applied AFTER DC removal and 85 Hz high-pass filtering (+12 dB = 4.0x). */
@@ -61,6 +67,9 @@
 /* Generous DMA ring buffer (~170 ms at 48 kHz) to prevent dropouts. */
 #define DMA_DESC_NUM            16
 #define DMA_FRAME_NUM           511
+
+/* Lock-free audio stream buffer between Core 0 capture task and Core 1 KWS task (~500 ms). */
+#define KWS_STREAM_BUF_BYTES    (OUTPUT_SAMPLE_RATE * sizeof(int16_t) / 2)
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -91,12 +100,16 @@ typedef struct
 } frontend_dsp_t;
 
 static i2s_chan_handle_t rx_handle;
-static volatile bool dma_overflowed;
+static volatile bool dma_overflowed = false;
 
-static int32_t raw_samples[CAPTURE_CHUNK_SAMPLES];
-static int16_t pcm_chunk[OUTPUT_CHUNK_SAMPLES];
 static int16_t *recording_buffer = NULL;
-static frontend_dsp_t dsp_chain;
+static StreamBufferHandle_t kws_stream_buf = NULL;
+static SemaphoreHandle_t uart_tx_mutex = NULL;
+static SemaphoreHandle_t record_start_sem = NULL;
+static SemaphoreHandle_t record_done_sem = NULL;
+
+static volatile bool uart_recording_active = false;
+static volatile bool capture_record_ok = false;
 
 
 /* ---------------------------------------------------------
@@ -146,7 +159,6 @@ static void biquad_design_highpass(biquad_t *section, float fs, float fc, float 
 
 static inline float biquad_step(biquad_t *section, float x)
 {
-    /* Direct Form II Transposed for superior single-precision numerical stability. */
     const float y = section->b0 * x + section->z1;
     section->z1 = section->b1 * x - section->a1 * y + section->z2;
     section->z2 = section->b2 * x - section->a2 * y;
@@ -162,10 +174,7 @@ static void frontend_dsp_reset(frontend_dsp_t *dsp)
     dsp->dc_prev_y = 0.0f;
     dsp->prng_state = 0xA341316CU;
 
-    /* 2nd-order Butterworth high-pass filter at 85 Hz removes rumble & power ripple. */
     biquad_design_highpass(&dsp->hpf, fs, HPF_CUTOFF_HZ, 0.70710678f);
-
-    /* 6th-order Butterworth anti-aliasing low-pass filter at 6.8 kHz before 3:1 decimation. */
     biquad_design_lowpass(&dsp->lpf[0], fs, LPF_CUTOFF_HZ, 0.51763809f);
     biquad_design_lowpass(&dsp->lpf[1], fs, LPF_CUTOFF_HZ, 0.70710678f);
     biquad_design_lowpass(&dsp->lpf[2], fs, LPF_CUTOFF_HZ, 1.93185165f);
@@ -185,19 +194,13 @@ static inline uint32_t xorshift32(uint32_t *state)
 
 static inline float frontend_filter_48k_sample(frontend_dsp_t *dsp, int32_t raw_i2s_word)
 {
-    /*
-       INMP441 outputs 24-bit signed 2's complement data in bits [31:8].
-       Shifting right by 8 discards the trailing 8 tri-state bus bits cleanly.
-    */
     const int32_t s24 = raw_i2s_word >> 8;
     const float x = (float)s24 * (1.0f / 8388608.0f);
 
-    /* First-order DC blocker (~11.5 Hz pole at 48 kHz). */
     const float dc_clean = x - dsp->dc_prev_x + 0.9985f * dsp->dc_prev_y;
     dsp->dc_prev_x = x;
     dsp->dc_prev_y = dc_clean;
 
-    /* High-pass rumble filter + 6th-order anti-aliasing low-pass cascade. */
     float y = biquad_step(&dsp->hpf, dc_clean);
     y = biquad_step(&dsp->lpf[0], y);
     y = biquad_step(&dsp->lpf[1], y);
@@ -210,7 +213,6 @@ static inline int16_t quantize_soft_dithered(frontend_dsp_t *dsp, float sample)
 {
     float amplified = sample * PREGAIN_LINEAR;
 
-    /* Smooth soft-knee saturation above 0.85 full-scale prevents harsh digital clipping. */
     const float knee = 0.85f;
     const float headroom = 1.0f - knee;
     const float abs_val = fabsf(amplified);
@@ -222,7 +224,6 @@ static inline int16_t quantize_soft_dithered(frontend_dsp_t *dsp, float sample)
         amplified = (amplified >= 0.0f) ? compressed : -compressed;
     }
 
-    /* Triangular PDF (TPDF) dither eliminates 16-bit quantization buzz on quiet speech. */
     const float r1 = (float)(xorshift32(&dsp->prng_state) & 0xFFFFU) * (1.0f / 65536.0f);
     const float r2 = (float)(xorshift32(&dsp->prng_state) & 0xFFFFU) * (1.0f / 65536.0f);
     const float tpdf_dither = r1 - r2;
@@ -242,7 +243,7 @@ static inline int16_t quantize_soft_dithered(frontend_dsp_t *dsp, float sample)
 
 
 /* ---------------------------------------------------------
-   UART INITIALIZATION & TRANSMISSION
+   UART INITIALIZATION & THREAD-SAFE TRANSMISSION
    --------------------------------------------------------- */
 
 static void uart_init(void)
@@ -282,7 +283,7 @@ static void uart_init(void)
 }
 
 
-static bool serial_write_all(const uint8_t *data, size_t length)
+static bool serial_write_raw(const uint8_t *data, size_t length)
 {
     size_t sent = 0;
 
@@ -312,72 +313,20 @@ static bool serial_write_all(const uint8_t *data, size_t length)
 }
 
 
-/* ---------------------------------------------------------
-   RECEIVE RECORD COMMAND
-   --------------------------------------------------------- */
-
-static bool wait_for_record_command(void)
+static bool serial_write_locked(const uint8_t *data, size_t length)
 {
-    char command[16];
-    size_t index = 0;
-    bool overflowed = false;
-    TickType_t next_ready_message = xTaskGetTickCount();
-    static const uint8_t ready_message[] = "READY\n";
-
-    while (1)
+    if (uart_tx_mutex == NULL)
     {
-        uint8_t received;
-
-        if ((int32_t)(xTaskGetTickCount() - next_ready_message) >= 0)
-        {
-            (void)serial_write_all(ready_message, sizeof(ready_message) - 1);
-            next_ready_message = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
-        }
-
-        int length = uart_read_bytes(
-            UART_PORT,
-            &received,
-            1,
-            pdMS_TO_TICKS(100)
-        );
-
-        if (length <= 0)
-        {
-            continue;
-        }
-
-        if (received == '\r' || received == '\n')
-        {
-            if (overflowed)
-            {
-                index = 0;
-                overflowed = false;
-                continue;
-            }
-
-            if (index == 0)
-            {
-                continue;
-            }
-
-            command[index] = '\0';
-
-            if (strcmp(command, "RECORD") == 0)
-            {
-                return true;
-            }
-
-            index = 0;
-        }
-        else if (!overflowed && index < sizeof(command) - 1)
-        {
-            command[index++] = (char)received;
-        }
-        else
-        {
-            overflowed = true;
-        }
+        return serial_write_raw(data, length);
     }
+
+    if (xSemaphoreTake(uart_tx_mutex, pdMS_TO_TICKS(250)) != pdTRUE)
+    {
+        return false;
+    }
+    const bool ok = serial_write_raw(data, length);
+    (void)xSemaphoreGive(uart_tx_mutex);
+    return ok;
 }
 
 
@@ -430,12 +379,6 @@ static void microphone_init(void)
 
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &std_config));
 
-    /*
-       Signal-integrity hardening for breadboard / jumper-wire setups:
-       1. Pull down DIN so INMP441's tri-stated bits [7:0] and unused right
-          channel slot never float or pick up clock crosstalk.
-       2. Lower clock/WS GPIO drive current to suppress fast-edge ringing.
-    */
     (void)gpio_set_pull_mode(I2S_DIN_GPIO, GPIO_PULLDOWN_ONLY);
     (void)gpio_set_drive_capability(I2S_BCLK_GPIO, GPIO_DRIVE_CAP_0);
     (void)gpio_set_drive_capability(I2S_WS_GPIO, GPIO_DRIVE_CAP_0);
@@ -453,214 +396,355 @@ static void microphone_init(void)
 
 
 /* ---------------------------------------------------------
-   WARMUP, QUIET CAPTURE, AND TRANSMISSION
+   CORE 0 HIGH-PRIORITY NON-BLOCKING AUDIO CAPTURE TASK
    --------------------------------------------------------- */
 
-static bool discard_and_prime_warmup(void)
+static void audio_capture_task(void *arg)
 {
-    size_t discarded = 0;
+    static int32_t raw_samples[CAPTURE_CHUNK_SAMPLES];
+    static int16_t pcm_chunk[OUTPUT_CHUNK_SAMPLES];
+    static frontend_dsp_t dsp_chain;
 
     frontend_dsp_reset(&dsp_chain);
+    ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
 
-    while (discarded < WARMUP_CAPTURE_SAMPLES)
+    /* Initial 1.0 s warmup primes DC blocker and anti-aliasing filters cleanly. */
+    size_t warmed = 0;
+    while (warmed < WARMUP_CAPTURE_SAMPLES)
     {
         size_t bytes_read = 0;
-
-        if (i2s_channel_read(
-                rx_handle,
-                raw_samples,
-                sizeof(raw_samples),
-                &bytes_read,
-                1000) != ESP_OK || bytes_read == 0)
+        if (i2s_channel_read(rx_handle, raw_samples, sizeof(raw_samples), &bytes_read, 1000) == ESP_OK)
         {
-            return false;
+            const size_t n = bytes_read / sizeof(int32_t);
+            for (size_t i = 0; i < n; i++)
+            {
+                (void)frontend_filter_48k_sample(&dsp_chain, raw_samples[i]);
+            }
+            warmed += n;
         }
-
-        const size_t count = bytes_read / sizeof(int32_t);
-        for (size_t i = 0; i < count; i++)
-        {
-            /* Prime DC blocker & biquad states so recording starts click-free. */
-            (void)frontend_filter_48k_sample(&dsp_chain, raw_samples[i]);
-        }
-
-        discarded += count;
     }
 
-    return true;
+    size_t decim_phase = 0;
+    bool recording_to_ram = false;
+    size_t recorded_samples = 0;
+
+    while (1)
+    {
+        /* Non-blocking check for a host RECORD request. */
+        if (!recording_to_ram &&
+            record_start_sem != NULL &&
+            xSemaphoreTake(record_start_sem, 0) == pdTRUE)
+        {
+            recording_to_ram = true;
+            recorded_samples = 0;
+            dma_overflowed = false;
+            capture_record_ok = true;
+        }
+
+        size_t bytes_read = 0;
+        esp_err_t err = i2s_channel_read(
+            rx_handle,
+            raw_samples,
+            sizeof(raw_samples),
+            &bytes_read,
+            1000
+        );
+
+        if (err != ESP_OK || bytes_read == 0)
+        {
+            if (recording_to_ram)
+            {
+                capture_record_ok = false;
+                recording_to_ram = false;
+                (void)xSemaphoreGive(record_done_sem);
+            }
+            continue;
+        }
+
+        const size_t samples_read = bytes_read / sizeof(int32_t);
+        size_t out_count = 0;
+
+        for (size_t i = 0; i < samples_read; i++)
+        {
+            const float filtered = frontend_filter_48k_sample(&dsp_chain, raw_samples[i]);
+            decim_phase++;
+
+            if (decim_phase == DECIMATION_FACTOR)
+            {
+                decim_phase = 0;
+                const int16_t s16 = quantize_soft_dithered(&dsp_chain, filtered);
+                pcm_chunk[out_count++] = s16;
+
+                if (recording_to_ram && recorded_samples < TOTAL_SAMPLES)
+                {
+                    if (recording_buffer != NULL)
+                    {
+                        recording_buffer[recorded_samples++] = s16;
+                    }
+                    else
+                    {
+                        recorded_samples++;
+                    }
+                }
+            }
+        }
+
+        if (recording_to_ram)
+        {
+            /* Stream fallback only if PSRAM/RAM buffer could not be allocated. */
+            if (recording_buffer == NULL && out_count > 0)
+            {
+                if (!serial_write_raw((const uint8_t *)pcm_chunk, out_count * sizeof(int16_t)))
+                {
+                    capture_record_ok = false;
+                }
+            }
+
+            if (recorded_samples >= TOTAL_SAMPLES)
+            {
+                if (dma_overflowed)
+                {
+                    capture_record_ok = false;
+                }
+                recording_to_ram = false;
+                (void)xSemaphoreGive(record_done_sem);
+            }
+        }
+        else if (out_count > 0 && kws_stream_buf != NULL)
+        {
+            /*
+               Non-blocking push (0 ticks wait) into lock-free stream buffer so
+               the capture task NEVER blocks on speech recognition inference.
+            */
+            (void)xStreamBufferSend(
+                kws_stream_buf,
+                pcm_chunk,
+                out_count * sizeof(int16_t),
+                0
+            );
+        }
+    }
 }
 
 
-static bool capture_quiet_to_ram_and_transmit(int16_t *buffer)
+/* ---------------------------------------------------------
+   CORE 1 ASYNCHRONOUS KEYWORD-SPOTTING & RGB LED TASK
+   --------------------------------------------------------- */
+
+static void voice_command_kws_task(void *arg)
+{
+    static int16_t kws_pcm_buf[OUTPUT_CHUNK_SAMPLES * 2];
+    char line_buf[96];
+
+    while (1)
+    {
+        const size_t rx_bytes = xStreamBufferReceive(
+            kws_stream_buf,
+            kws_pcm_buf,
+            sizeof(kws_pcm_buf),
+            pdMS_TO_TICKS(100)
+        );
+
+        if (rx_bytes == 0 || uart_recording_active)
+        {
+            continue;
+        }
+
+        const size_t sample_count = rx_bytes / sizeof(int16_t);
+        const kws_result_t result = kws_engine_process_pcm16(kws_pcm_buf, sample_count);
+
+        if (result.command == KWS_CMD_LIGHT_ON)
+        {
+            (void)rgb_led_set_green(true);
+            if (!uart_recording_active)
+            {
+                const int pct_on = (int)lrintf(result.prob_light_on * 100.0f);
+                const int len = snprintf(
+                    line_buf,
+                    sizeof(line_buf),
+                    "VOICE_CMD:LIGHT_ON (conf=%d%% peak=%ddBFS)\n",
+                    pct_on,
+                    (int)result.peak_dbfs
+                );
+                if (len > 0)
+                {
+                    (void)serial_write_locked((const uint8_t *)line_buf, (size_t)len);
+                }
+            }
+        }
+        else if (result.command == KWS_CMD_LIGHT_OFF)
+        {
+            (void)rgb_led_set_green(false);
+            if (!uart_recording_active)
+            {
+                const int pct_off = (int)lrintf(result.prob_light_off * 100.0f);
+                const int len = snprintf(
+                    line_buf,
+                    sizeof(line_buf),
+                    "VOICE_CMD:LIGHT_OFF (conf=%d%% peak=%ddBFS)\n",
+                    pct_off,
+                    (int)result.peak_dbfs
+                );
+                if (len > 0)
+                {
+                    (void)serial_write_locked((const uint8_t *)line_buf, (size_t)len);
+                }
+            }
+        }
+        else if (result.utterance_ended && !uart_recording_active)
+        {
+            const int pct_on = (int)lrintf(result.prob_light_on * 100.0f);
+            const int pct_off = (int)lrintf(result.prob_light_off * 100.0f);
+            const int len = snprintf(
+                line_buf,
+                sizeof(line_buf),
+                "VOICE_HEARD:ignored (dur=%ums peak=%ddBFS on=%d%% off=%d%%)\n",
+                (unsigned)result.duration_ms,
+                (int)result.peak_dbfs,
+                pct_on,
+                pct_off
+            );
+            if (len > 0)
+            {
+                (void)serial_write_locked((const uint8_t *)line_buf, (size_t)len);
+            }
+        }
+    }
+}
+
+
+/* ---------------------------------------------------------
+   UART PROTOCOL: WAIT FOR RECORD & TRANSFER WAV PCM
+   --------------------------------------------------------- */
+
+static bool wait_for_record_command(void)
+{
+    char command[16];
+    size_t index = 0;
+    bool overflowed = false;
+    TickType_t next_ready_message = xTaskGetTickCount();
+    static const uint8_t ready_message[] = "READY\n";
+
+    while (1)
+    {
+        uint8_t received;
+
+        if ((int32_t)(xTaskGetTickCount() - next_ready_message) >= 0)
+        {
+            (void)serial_write_locked(ready_message, sizeof(ready_message) - 1);
+            next_ready_message = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+        }
+
+        int length = uart_read_bytes(
+            UART_PORT,
+            &received,
+            1,
+            pdMS_TO_TICKS(100)
+        );
+
+        if (length <= 0)
+        {
+            continue;
+        }
+
+        if (received == '\r' || received == '\n')
+        {
+            if (overflowed)
+            {
+                index = 0;
+                overflowed = false;
+                continue;
+            }
+
+            if (index == 0)
+            {
+                continue;
+            }
+
+            command[index] = '\0';
+
+            if (strcmp(command, "RECORD") == 0)
+            {
+                return true;
+            }
+
+            index = 0;
+        }
+        else if (!overflowed && index < sizeof(command) - 1)
+        {
+            command[index++] = (char)received;
+        }
+        else
+        {
+            overflowed = true;
+        }
+    }
+}
+
+
+static bool execute_host_recording_session(void)
 {
     static const uint8_t recording_marker[] = "RECORDING\n";
     static const uint8_t start_marker[] = "PCMSTART\n";
     static const uint8_t end_marker[] = "PCMEND\n";
 
-    if (!discard_and_prime_warmup())
+    uart_recording_active = true;
+    (void)xStreamBufferReset(kws_stream_buf);
+
+    /* Hold UART mutex across the entire capture + binary PCM transfer session. */
+    if (xSemaphoreTake(uart_tx_mutex, pdMS_TO_TICKS(1000)) != pdTRUE)
     {
+        uart_recording_active = false;
         return false;
     }
 
-    /*
-       Notify host that active capture is beginning, then flush UART completely
-       so the 3.3V supply rail and USB-UART bridge remain 100% quiet during capture.
-    */
-    if (!serial_write_all(recording_marker, sizeof(recording_marker) - 1))
+    bool ok = true;
+    if (recording_buffer != NULL)
     {
-        return false;
+        ok = serial_write_raw(recording_marker, sizeof(recording_marker) - 1) &&
+             (uart_wait_tx_done(UART_PORT, pdMS_TO_TICKS(500)) == ESP_OK);
     }
-    if (uart_wait_tx_done(UART_PORT, pdMS_TO_TICKS(500)) != ESP_OK)
+    else
     {
-        return false;
+        ok = serial_write_raw(start_marker, sizeof(start_marker) - 1);
     }
 
-    /* Drain any stale DMA samples accumulated while UART finished flushing. */
-    size_t flush_bytes = 0;
-    (void)i2s_channel_read(rx_handle, raw_samples, sizeof(raw_samples), &flush_bytes, 20);
-    for (size_t i = 0; i < flush_bytes / sizeof(int32_t); i++)
+    if (ok)
     {
-        (void)frontend_filter_48k_sample(&dsp_chain, raw_samples[i]);
-    }
+        /* Drain any stale completion token and trigger Core 0 quiet capture. */
+        (void)xSemaphoreTake(record_done_sem, 0);
+        (void)xSemaphoreGive(record_start_sem);
 
-    dma_overflowed = false;
-
-    size_t out_samples = 0;
-    size_t decim_phase = 0;
-
-    while (out_samples < TOTAL_SAMPLES)
-    {
-        size_t bytes_read = 0;
-
-        esp_err_t result = i2s_channel_read(
-            rx_handle,
-            raw_samples,
-            sizeof(raw_samples),
-            &bytes_read,
-            1000
-        );
-
-        if (result != ESP_OK || bytes_read == 0)
+        /* Wait up to 15 seconds for the 10-second capture to finish. */
+        if (xSemaphoreTake(record_done_sem, pdMS_TO_TICKS((RECORD_SECONDS + 5) * 1000)) != pdTRUE)
         {
-            return false;
+            ok = false;
         }
-
-        const size_t samples_read = bytes_read / sizeof(int32_t);
-
-        for (size_t i = 0; i < samples_read && out_samples < TOTAL_SAMPLES; i++)
+        else if (!capture_record_ok)
         {
-            const float filtered = frontend_filter_48k_sample(&dsp_chain, raw_samples[i]);
-            decim_phase++;
-
-            if (decim_phase == DECIMATION_FACTOR)
-            {
-                decim_phase = 0;
-                buffer[out_samples++] = quantize_soft_dithered(&dsp_chain, filtered);
-            }
+            ok = false;
         }
     }
 
-    if (dma_overflowed)
+    if (ok && recording_buffer != NULL)
     {
-        return false;
+        ok = serial_write_raw(start_marker, sizeof(start_marker) - 1) &&
+             serial_write_raw((const uint8_t *)recording_buffer, TOTAL_SAMPLES * sizeof(int16_t)) &&
+             serial_write_raw(end_marker, sizeof(end_marker) - 1) &&
+             (uart_wait_tx_done(UART_PORT, portMAX_DELAY) == ESP_OK);
+    }
+    else if (ok)
+    {
+        ok = serial_write_raw(end_marker, sizeof(end_marker) - 1) &&
+             (uart_wait_tx_done(UART_PORT, portMAX_DELAY) == ESP_OK);
     }
 
-    /* Capture finished cleanly; now transmit PCM frame over UART. */
-    if (!serial_write_all(start_marker, sizeof(start_marker) - 1))
-    {
-        return false;
-    }
+    (void)xSemaphoreGive(uart_tx_mutex);
 
-    if (!serial_write_all(
-            (const uint8_t *)buffer,
-            TOTAL_SAMPLES * sizeof(int16_t)))
-    {
-        return false;
-    }
-
-    if (!serial_write_all(end_marker, sizeof(end_marker) - 1))
-    {
-        return false;
-    }
-
-    return uart_wait_tx_done(UART_PORT, portMAX_DELAY) == ESP_OK;
-}
-
-
-static bool record_and_stream_fallback(void)
-{
-    static const uint8_t start_marker[] = "PCMSTART\n";
-    static const uint8_t end_marker[] = "PCMEND\n";
-
-    if (!discard_and_prime_warmup())
-    {
-        return false;
-    }
-
-    if (!serial_write_all(start_marker, sizeof(start_marker) - 1))
-    {
-        return false;
-    }
-
-    dma_overflowed = false;
-
-    size_t total_sent_samples = 0;
-    size_t decim_phase = 0;
-
-    while (total_sent_samples < TOTAL_SAMPLES)
-    {
-        size_t bytes_read = 0;
-
-        esp_err_t result = i2s_channel_read(
-            rx_handle,
-            raw_samples,
-            sizeof(raw_samples),
-            &bytes_read,
-            1000
-        );
-
-        if (result != ESP_OK || bytes_read == 0)
-        {
-            return false;
-        }
-
-        const size_t samples_read = bytes_read / sizeof(int32_t);
-        size_t chunk_out = 0;
-
-        for (size_t i = 0; i < samples_read && (total_sent_samples + chunk_out) < TOTAL_SAMPLES; i++)
-        {
-            const float filtered = frontend_filter_48k_sample(&dsp_chain, raw_samples[i]);
-            decim_phase++;
-
-            if (decim_phase == DECIMATION_FACTOR)
-            {
-                decim_phase = 0;
-                pcm_chunk[chunk_out++] = quantize_soft_dithered(&dsp_chain, filtered);
-            }
-        }
-
-        if (chunk_out > 0)
-        {
-            if (!serial_write_all(
-                    (const uint8_t *)pcm_chunk,
-                    chunk_out * sizeof(int16_t)))
-            {
-                return false;
-            }
-            total_sent_samples += chunk_out;
-        }
-    }
-
-    if (dma_overflowed)
-    {
-        return false;
-    }
-
-    if (!serial_write_all(end_marker, sizeof(end_marker) - 1))
-    {
-        return false;
-    }
-
-    return uart_wait_tx_done(UART_PORT, portMAX_DELAY) == ESP_OK;
+    kws_engine_reset_stream();
+    (void)xStreamBufferReset(kws_stream_buf);
+    uart_recording_active = false;
+    return ok;
 }
 
 
@@ -674,12 +758,16 @@ void app_main(void)
     esp_log_level_set("*", ESP_LOG_NONE);
 
     uart_init();
+    const bool rgb_ok = (rgb_led_init() == ESP_OK);
+    if (rgb_ok)
+    {
+        /* Brief 250 ms green boot wink confirms RGB LED hardware is wired and active. */
+        (void)rgb_led_set_green(true);
+        vTaskDelay(pdMS_TO_TICKS(250));
+        (void)rgb_led_set_green(false);
+    }
     microphone_init();
 
-    /*
-       Allocate full 10-second capture buffer (320 KB) in PSRAM (or internal heap)
-       so UART TX remains completely silent while the microphone is recording.
-    */
     const size_t buffer_bytes = TOTAL_SAMPLES * sizeof(int16_t);
     recording_buffer = (int16_t *)heap_caps_malloc(
         buffer_bytes,
@@ -690,28 +778,62 @@ void app_main(void)
         recording_buffer = (int16_t *)malloc(buffer_bytes);
     }
 
+    uart_tx_mutex = xSemaphoreCreateMutex();
+    record_start_sem = xSemaphoreCreateBinary();
+    record_done_sem = xSemaphoreCreateBinary();
+    kws_stream_buf = xStreamBufferCreate(KWS_STREAM_BUF_BYTES, OUTPUT_CHUNK_SAMPLES * sizeof(int16_t));
+
+    const bool kws_ready = kws_engine_init();
+
+    {
+        char boot_msg[96];
+        const int n = snprintf(
+            boot_msg,
+            sizeof(boot_msg),
+            "STATUS: KWS=%s RGB=%s BUF=%s (Say 'ESP light on' or 'ESP light off')\n",
+            kws_ready ? "OK" : "ERR",
+            rgb_ok ? "OK" : "ERR",
+            (recording_buffer != NULL) ? "PSRAM" : "STREAM"
+        );
+        if (n > 0)
+        {
+            (void)serial_write_locked((const uint8_t *)boot_msg, (size_t)n);
+        }
+    }
+
+    /* Core 0: Dedicated high-priority I2S capture & front-end DSP task (never blocked). */
+    xTaskCreatePinnedToCore(
+        audio_capture_task,
+        "audio_cap",
+        4096,
+        NULL,
+        6,
+        NULL,
+        0
+    );
+
+    /* Core 1: Asynchronous keyword-spotting & RGB LED control task. */
+    if (kws_ready && kws_stream_buf != NULL)
+    {
+        xTaskCreatePinnedToCore(
+            voice_command_kws_task,
+            "kws_voice",
+            6144,
+            NULL,
+            3,
+            NULL,
+            1
+        );
+    }
+
     while (1)
     {
         wait_for_record_command();
 
-        ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
-
-        bool success;
-        if (recording_buffer != NULL)
-        {
-            success = capture_quiet_to_ram_and_transmit(recording_buffer);
-        }
-        else
-        {
-            success = record_and_stream_fallback();
-        }
-
-        ESP_ERROR_CHECK(i2s_channel_disable(rx_handle));
-
-        if (!success)
+        if (!execute_host_recording_session())
         {
             static const uint8_t error_message[] = "PCMERROR\n";
-            (void)serial_write_all(error_message, sizeof(error_message) - 1);
+            (void)serial_write_locked(error_message, sizeof(error_message) - 1);
         }
     }
 }

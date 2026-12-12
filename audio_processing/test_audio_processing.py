@@ -142,6 +142,57 @@ class AudioProcessingTests(unittest.TestCase):
             self.assertEqual(len(out), len(samples))
             self.assertGreater(after.speech_to_background_db, before.speech_to_background_db + 8.0)
 
+    def test_kws_recognizes_commands_and_rejects_random_speech_and_noise(self):
+        import numpy as np
+        from .kws_model import KwsWeights, classify_utterance_samples
+        from .train_kws import synth_klatt_phrase
+
+        npz_path = Path(__file__).resolve().parent / "kws_weights.npz"
+        self.assertTrue(npz_path.is_file(), "kws_weights.npz checkpoint must exist")
+        ckpt = np.load(npz_path)
+        weights = KwsWeights(
+            ckpt["conv1_w"], ckpt["conv1_b"],
+            ckpt["dw2_w"], ckpt["dw2_b"], ckpt["pw2_w"], ckpt["pw2_b"],
+            ckpt["dw3_w"], ckpt["dw3_b"], ckpt["pw3_w"], ckpt["pw3_b"],
+            ckpt["fc1_w"], ckpt["fc1_b"], ckpt["fc2_w"], ckpt["fc2_b"],
+        )
+
+        rng = np.random.default_rng(101)
+
+        # 1. Must recognize "ESP light on" across speakers and volume levels
+        on_wav = synth_klatt_phrase(rng, ["E", "S", "P", "LIGHT", "ON"])
+        self.assertEqual(classify_utterance_samples(on_wav, weights)[0], "LIGHT_ON")
+        self.assertEqual(classify_utterance_samples(on_wav * 0.08, weights)[0], "LIGHT_ON")
+
+        # 2. Must recognize "ESP light off" across speakers, soft '/f/' endings, and long paused utterances
+        off_wav = synth_klatt_phrase(rng, ["E", "S", "P", "LIGHT", "OFF"])
+        self.assertEqual(classify_utterance_samples(off_wav, weights)[0], "LIGHT_OFF")
+        self.assertEqual(classify_utterance_samples(off_wav * 0.08, weights)[0], "LIGHT_OFF")
+
+        soft_f_off = off_wav.copy()
+        tail_n = int(0.18 * 16000)
+        soft_f_off[-tail_n:] *= np.linspace(1.0, 0.25, tail_n, dtype=np.float32)
+        self.assertEqual(classify_utterance_samples(soft_f_off, weights)[0], "LIGHT_OFF")
+
+        # 3. Must reject partial phrases, generic speech, pure noise, and short impulses
+        for neg_tokens in (
+            ["LIGHT", "ON"],
+            ["LIGHT", "OFF"],
+            ["TURN", "LIGHT", "ON"],
+            ["TURN", "LIGHT", "OFF"],
+            ["E", "S", "P"],
+            ["UNK", "UNK", "UNK"],
+        ):
+            neg_wav = synth_klatt_phrase(rng, neg_tokens)
+            self.assertEqual(classify_utterance_samples(neg_wav, weights)[0], "NONE")
+
+        noise_only = (0.01 * rng.standard_normal(16000 * 2)).astype(np.float32)
+        self.assertEqual(classify_utterance_samples(noise_only, weights)[0], "NONE")
+
+        short_clap = np.zeros(16000, dtype=np.float32)
+        short_clap[4000:4800] = 0.7 * rng.standard_normal(800).astype(np.float32)
+        self.assertEqual(classify_utterance_samples(short_clap, weights)[0], "NONE")
+
 
 if __name__ == "__main__":
     unittest.main()

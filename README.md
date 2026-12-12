@@ -1,6 +1,22 @@
 # ESP32-S3 AI Voice Notes
 
-An ESP32-S3 voice recorder using an INMP441 I2S MEMS microphone. The ESP32 captures clean, oversampled PCM audio in UART-silent mode and transfers it to a computer, where the studio Python DSP pipeline restores and enhances it into a crystal-clear voice note.
+An ESP32-S3 voice recorder and offline voice-command controller using an INMP441 I2S MEMS microphone. The ESP32 continuously runs on-device keyword spotting to control its built-in RGB LED (`"ESP light on"` / `"ESP light off"`), and seamlessly captures clean, oversampled 10-second PCM voice notes in UART-silent mode for studio Python DSP enhancement.
+
+## Voice-Controlled RGB LED Commands (Always-On Offline KWS)
+
+Whenever the ESP32-S3 is powered on and idle (not actively recording a 10-second WAV file for the computer), it listens continuously for two spoken commands:
+
+| Spoken Command | Built-in RGB LED Action | UART Status Event |
+|---|---|---|
+| **"ESP light on"** | Turns built-in WS2812 RGB LED **ON (Green)** | `VOICE_CMD:LIGHT_ON` |
+| **"ESP light off"** | Turns built-in WS2812 RGB LED **OFF** | `VOICE_CMD:LIGHT_OFF` |
+| Any other speech / noise / partial phrase (e.g. *"light on"*, *"hello"*) | **Ignored** (LED state unchanged) | *(none)* |
+
+### On-Device Speech Recognition Architecture
+- **Non-Blocking Dual-Core FreeRTOS Pipeline (`src/main.c`)**:
+  - **Core 0 (`audio_capture_task`, Priority 6)**: Dedicated I2S DMA reader (`48 kHz` $\rightarrow$ 6th-order Butterworth anti-aliasing filter $\rightarrow$ `16 kHz` decimation) pushing frames with `0`-tick wait into a lock-free `StreamBuffer` so audio capture is never blocked.
+  - **Core 1 (`voice_command_kws_task`, Priority 3)**: Runs streaming utterance endpointing, `512`-pt FFT + `20` Log-Mel filterbanks + utterance CMVN + `4` articulatory sibilant/voicing ratios resampled to a speaking-rate-invariant `40 x 24` grid, classified by a **5-layer 1D Depthwise-Separable CNN (DS-CNN)** (`src/kws_engine.c`, `src/kws_weights.h`) plus a **two-stage phonetic prefix/tail verifier**.
+- **Hardware WS2812 RGB LED Driver (`src/rgb_led.c`)**: Uses ESP-IDF's hardware RMT peripheral (`esp_driver_rmt`) on `GPIO 48` (ESP32-S3-DevKitC-1 v1.0 / N16R8) and mirrors to `GPIO 38` (DevKitC-1 v1.1).
 
 ## Key Quality Improvements
 
@@ -39,11 +55,17 @@ An ESP32-S3 voice recorder using an INMP441 I2S MEMS microphone. The ESP32 captu
 ```text
 ESP32S3_AI_VoiceNotes/
 |-- platformio.ini
-|-- src/main.c                         # ESP32-S3 48->16 kHz quiet-capture firmware
+|-- src/
+|   |-- main.c                         # Dual-core non-blocking I2S capture + UART + KWS tasks
+|   |-- rgb_led.h / rgb_led.c          # Hardware RMT WS2812 built-in RGB LED driver (GPIO 48/38)
+|   |-- kws_engine.h / kws_engine.c    # Streaming Mel-FFT + 1D DS-CNN + phonetic keyword spotter
+|   `-- kws_weights.h                  # Exported Mel filterbank & DS-CNN model weights
 |-- record_audio.py                    # Serial recorder + automatic studio enhancer
 |-- process_audio.py                   # CLI launcher for audio enhancement
 |-- requirements-audio.txt             # NumPy & Matplotlib dependencies
-`-- audio_processing/                  # Studio voice restoration & analysis package
+`-- audio_processing/                  # Studio voice restoration, KWS trainer, & analysis package
+    |-- kws_model.py                   # Shared Python 40x24 Log-Mel + DS-CNN inference & C exporter
+    |-- train_kws.py                   # Multi-speaker + Klatt formant KWS trainer
     |-- analyze_audio.py               # Diagnostic CLI
     |-- process_audio.py               # Enhancement CLI
     |-- pipeline.py                    # End-to-end 10-stage studio pipeline
