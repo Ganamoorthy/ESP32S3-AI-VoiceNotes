@@ -46,6 +46,38 @@ def available_ports_summary() -> str:
     return ", ".join(f"{p.device} ({p.description})" for p in ports)
 
 
+def open_esp32_serial(port: str, baud_rate: int = BAUD_RATE) -> serial.Serial:
+    """Open the serial port without toggling DTR/RTS so an active relay stays on."""
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = baud_rate
+    ser.timeout = 0.25
+    ser.write_timeout = 10
+    ser.dtr = False
+    ser.rts = False
+    ser.open()
+    return ser
+
+
+def wait_until_esp32_ready(ser: serial.Serial) -> None:
+    """Sync with a running ESP32 without resetting it; reset only if unresponsive."""
+    ser.reset_input_buffer()
+    try:
+        wait_for_message(ser, (b"READY",), timeout_s=3.5)
+        return
+    except TimeoutError:
+        pass
+
+    # Fallback: pulse RTS reset if the board was unresponsive on first attach.
+    ser.dtr = False
+    ser.rts = True
+    time.sleep(0.1)
+    ser.rts = False
+    time.sleep(1.5)
+    ser.reset_input_buffer()
+    wait_for_message(ser, (b"READY",), timeout_s=15.0)
+
+
 def wait_for_message(ser: serial.Serial, expected_messages: tuple[bytes, ...], timeout_s: float = 15.0) -> bytes:
     deadline = time.monotonic() + timeout_s
 
@@ -135,6 +167,23 @@ def receive_audio(ser: serial.Serial) -> bytearray:
     return audio_data
 
 
+def capture_take(ser: serial.Serial) -> bytearray:
+    """Trigger one 10-second UART-silent capture on the ESP32 and return raw PCM16 bytes."""
+    ser.reset_input_buffer()
+    ser.write(b"RECORD\n")
+    ser.flush()
+
+    marker = wait_for_message(ser, (b"RECORDING", b"PCMSTART"), timeout_s=15.0)
+    if marker == b"RECORDING":
+        wait_during_quiet_recording(ser, DURATION_SECONDS)
+    else:
+        print("Recording stream started (legacy streaming mode)...")
+
+    audio_data = receive_audio(ser)
+    wait_for_message(ser, (b"PCMEND",), timeout_s=10.0)
+    return audio_data
+
+
 # ---------------------------------------------------------
 # SAVE WAV FILE
 # ---------------------------------------------------------
@@ -161,7 +210,7 @@ def enhance_saved_recording(raw_path: Path, processed_path: Path) -> None:
     sample_rate, samples = read_mono_pcm16(raw_path)
     before_report = analyze(samples, sample_rate)
 
-    config = ProcessingConfig()  # Defaults to full studio denoising + voice clarity EQ + smart AGC
+    config = ProcessingConfig()  # Defaults to AI denoising (or studio if not installed) + voice clarity EQ + smart AGC
     processed = process_samples(samples, sample_rate, config)
     write_mono_pcm16(processed_path, sample_rate, processed)
 
@@ -190,36 +239,14 @@ def main() -> None:
     print(f"Expected audio size: {TOTAL_BYTES} bytes")
 
     try:
-        with serial.Serial(
-            args.port,
-            BAUD_RATE,
-            timeout=0.25,
-            write_timeout=10,
-        ) as ser:
-            print("\nConnected to ESP32-S3.")
-
-            # Opening the port commonly resets the ESP32 through DTR/RTS.
-            ser.reset_input_buffer()
-            time.sleep(2.0)
-
+        with open_esp32_serial(args.port, BAUD_RATE) as ser:
+            print("\nConnected to ESP32-S3 (relay state preserved).")
             print("Waiting for ESP32 readiness...")
-            wait_for_message(ser, (b"READY",), timeout_s=15.0)
+            wait_until_esp32_ready(ser)
             print("ESP32 is ready.")
 
             print("Warming up microphone (1.0 s)...")
-            ser.write(b"RECORD\n")
-            ser.flush()
-
-            marker = wait_for_message(ser, (b"RECORDING", b"PCMSTART"), timeout_s=15.0)
-            if marker == b"RECORDING":
-                wait_during_quiet_recording(ser, DURATION_SECONDS)
-            else:
-                print("Recording stream started (legacy streaming mode)...")
-
-            audio_data = receive_audio(ser)
-
-            print("Verifying PCMEND...")
-            wait_for_message(ser, (b"PCMEND",), timeout_s=10.0)
+            audio_data = capture_take(ser)
             print("Transmission completed without sample drops.")
 
             save_wav(audio_data, args.output)

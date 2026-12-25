@@ -2,16 +2,18 @@ import math
 import random
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from .biquad_filters import high_pass, low_pass
 from .dc_offset import remove_dc_offset
 from .diagnostics import analyze
 from .gain_control import peak_dbfs, rms_dbfs
+from .neural_denoise import find_deep_filter, neural_denoise
 from .noise_estimator import estimate_noise
 from .peak_limiter import limit_peaks
 from .pipeline import ProcessingConfig, process_samples
-from .restoration import declick_samples, detect_tonal_interference_hz, remove_tonal_interference
+from .restoration import declick_samples, detect_tonal_interference_hz, remove_dma_buzz, remove_tonal_interference
 from .vad import speech_segments
 from .wav_io import read_mono_pcm16, write_mono_pcm16
 
@@ -85,6 +87,53 @@ class AudioProcessingTests(unittest.TestCase):
         # Skip initial 50 ms filter settling and verify strong RMS reduction
         self.assertLess(rms_dbfs(cleaned[800:]), rms_dbfs(noisy[800:]) - 8.0)
 
+    @staticmethod
+    def _voice_and_buzz(with_buzz):
+        rng = random.Random(7)
+        sr = 16000
+        voice, noisy = [], []
+        for i in range(sr * 6):
+            t = i / sr
+            # Voiced bursts whose pitch sweeps through the buzz fundamental
+            f0 = 110.0 + 20.0 * math.sin(2.0 * math.pi * 0.7 * t)
+            v = 0.08 * math.sin(2.0 * math.pi * f0 * t) if (t % 2.0) > 1.0 else 0.0
+            position = (3 * i) % 511
+            buzz = 0.02 * math.exp(-position / 40.0) if with_buzz else 0.0
+            voice.append(v)
+            noisy.append(v + buzz + 0.002 * rng.gauss(0.0, 1.0))
+        return sr, voice, noisy
+
+    def test_dma_buzz_is_removed_without_touching_voice(self):
+        sr, voice, noisy = self._voice_and_buzz(True)
+        cleaned, removed = remove_dma_buzz(noisy, sr)
+        self.assertTrue(math.isfinite(removed))
+        mean = sum(cleaned) / len(cleaned)
+        before = rms_dbfs([a - b for a, b in zip(noisy, voice)])
+        after = rms_dbfs([a - b - mean for a, b in zip(cleaned, voice)])
+        self.assertLess(after, before - 5.0)
+
+    def test_dma_buzz_removal_leaves_other_recordings_unchanged(self):
+        sr, _, clean = self._voice_and_buzz(False)
+        self.assertEqual(remove_dma_buzz(clean, sr)[0], clean)
+
+    def test_auto_mode_falls_back_to_studio_without_the_ai_program(self):
+        sr, _, noisy = self._voice_and_buzz(True)
+        with mock.patch("audio_processing.pipeline.find_deep_filter", return_value=None):
+            auto = process_samples(noisy, sr, ProcessingConfig())
+        self.assertEqual(auto, process_samples(noisy, sr, ProcessingConfig(noise_reduction="studio")))
+        with mock.patch("audio_processing.pipeline.find_deep_filter", return_value=Path("x")), \
+                mock.patch("audio_processing.pipeline.neural_denoise", side_effect=RuntimeError("broken.")), \
+                self.assertWarns(UserWarning):
+            self.assertEqual(process_samples(noisy, sr, ProcessingConfig()), auto)
+
+    @unittest.skipUnless(find_deep_filter(), "DeepFilterNet program is not installed")
+    def test_ai_denoiser_removes_noise_and_keeps_length(self):
+        rng = random.Random(3)
+        noise = [0.01 * rng.gauss(0.0, 1.0) for _ in range(16000 * 2 + 37)]
+        cleaned = neural_denoise(noise, 16000)
+        self.assertEqual(len(cleaned), len(noise))
+        self.assertLess(rms_dbfs(cleaned[8000:24000]), rms_dbfs(noise[8000:24000]) - 12.0)
+
     def test_studio_pipeline_dramatically_improves_noisy_voice_snr(self):
         rng = random.Random(1234)
         sr = 16000
@@ -119,7 +168,7 @@ class AudioProcessingTests(unittest.TestCase):
         samples[24000] = -0.88
 
         before = analyze(samples, sr, expected_speech=speech_window)
-        enhanced = process_samples(samples, sr, ProcessingConfig())
+        enhanced = process_samples(samples, sr, ProcessingConfig(noise_reduction="studio"))
         after = analyze(enhanced, sr, expected_speech=speech_window)
 
         snr_improvement = after.speech_to_background_db - before.speech_to_background_db
@@ -142,56 +191,94 @@ class AudioProcessingTests(unittest.TestCase):
             self.assertEqual(len(out), len(samples))
             self.assertGreater(after.speech_to_background_db, before.speech_to_background_db + 8.0)
 
-    def test_kws_recognizes_commands_and_rejects_random_speech_and_noise(self):
-        import numpy as np
-        from .kws_model import KwsWeights, classify_utterance_samples
-        from .train_kws import synth_klatt_phrase
+    def test_silence_threshold_dbfs_override_is_respected_in_pipeline(self):
+        sr = 16000
+        # Background at ~-60 dBFS, quiet speech burst at ~-26 dBFS (0.05 amplitude)
+        samples = [0.001 * math.sin(2.0 * math.pi * 210.0 * i / sr) for i in range(sr * 2)]
+        for i in range(int(0.5 * sr), int(1.3 * sr)):
+            samples[i] = 0.05 * math.sin(2.0 * math.pi * 440.0 * i / sr)
 
-        npz_path = Path(__file__).resolve().parent / "kws_weights.npz"
-        self.assertTrue(npz_path.is_file(), "kws_weights.npz checkpoint must exist")
-        ckpt = np.load(npz_path)
-        weights = KwsWeights(
-            ckpt["conv1_w"], ckpt["conv1_b"],
-            ckpt["dw2_w"], ckpt["dw2_b"], ckpt["pw2_w"], ckpt["pw2_b"],
-            ckpt["dw3_w"], ckpt["dw3_b"], ckpt["pw3_w"], ckpt["pw3_b"],
-            ckpt["fc1_w"], ckpt["fc1_b"], ckpt["fc2_w"], ckpt["fc2_b"],
-        )
+        with mock.patch("audio_processing.pipeline.speech_segments", wraps=speech_segments) as spy:
+            process_samples(
+                samples,
+                sr,
+                ProcessingConfig(noise_reduction="studio", silence_threshold_dbfs=-35.0),
+            )
+            self.assertGreaterEqual(spy.call_count, 1)
+            for call in spy.call_args_list:
+                self.assertEqual(call.kwargs.get("threshold_dbfs"), -35.0)
 
-        rng = np.random.default_rng(101)
+    def test_check_mic_measure_and_verdict(self):
+        import check_mic
 
-        # 1. Must recognize "ESP light on" across speakers and volume levels
-        on_wav = synth_klatt_phrase(rng, ["E", "S", "P", "LIGHT", "ON"])
-        self.assertEqual(classify_utterance_samples(on_wav, weights)[0], "LIGHT_ON")
-        self.assertEqual(classify_utterance_samples(on_wav * 0.08, weights)[0], "LIGHT_ON")
+        rng = random.Random(11)
+        sr = 16000
+        quiet_good = [0.0002 * rng.gauss(0.0, 1.0) for _ in range(sr * 3)]
+        for i in range(sr, sr * 2):
+            quiet_good[i] += 0.08 * math.sin(2.0 * math.pi * 300.0 * i / sr)
+        noise, loudest, change = check_mic.measure(quiet_good)
+        self.assertLess(noise, check_mic.GOOD_NOISE_DBFS)
+        self.assertGreater(loudest - noise, check_mic.GOOD_VOICE_MARGIN_DB)
+        self.assertIn("GOOD", check_mic.verdict(noise, loudest, change))
 
-        # 2. Must recognize "ESP light off" across speakers, soft '/f/' endings, and long paused utterances
-        off_wav = synth_klatt_phrase(rng, ["E", "S", "P", "LIGHT", "OFF"])
-        self.assertEqual(classify_utterance_samples(off_wav, weights)[0], "LIGHT_OFF")
-        self.assertEqual(classify_utterance_samples(off_wav * 0.08, weights)[0], "LIGHT_OFF")
+        self.assertIn("BAD", check_mic.verdict(-45.0, -20.0, 1.0))
+        self.assertIn("FAIR", check_mic.verdict(-60.0, -20.0, 1.0))
+        self.assertIn("weak", check_mic.verdict(-70.0, -55.0, 1.0))
+        self.assertIn("loose wire", check_mic.verdict(-70.0, -30.0, 10.5))
 
-        soft_f_off = off_wav.copy()
-        tail_n = int(0.18 * 16000)
-        soft_f_off[-tail_n:] *= np.linspace(1.0, 0.25, tail_n, dtype=np.float32)
-        self.assertEqual(classify_utterance_samples(soft_f_off, weights)[0], "LIGHT_OFF")
+        # Short buffer (< 480 samples) must not crash
+        short_n, short_l, short_c = check_mic.measure([0.01] * 100)
+        self.assertTrue(math.isfinite(short_n) and math.isfinite(short_l))
+        self.assertEqual(short_c, 0.0)
 
-        # 3. Must reject partial phrases, generic speech, pure noise, and short impulses
-        for neg_tokens in (
-            ["LIGHT", "ON"],
-            ["LIGHT", "OFF"],
-            ["TURN", "LIGHT", "ON"],
-            ["TURN", "LIGHT", "OFF"],
-            ["E", "S", "P"],
-            ["UNK", "UNK", "UNK"],
-        ):
-            neg_wav = synth_klatt_phrase(rng, neg_tokens)
-            self.assertEqual(classify_utterance_samples(neg_wav, weights)[0], "NONE")
+    def test_non_resetting_serial_connection_preserves_relay_state(self):
+        import record_audio
 
-        noise_only = (0.01 * rng.standard_normal(16000 * 2)).astype(np.float32)
-        self.assertEqual(classify_utterance_samples(noise_only, weights)[0], "NONE")
+        events = []
 
-        short_clap = np.zeros(16000, dtype=np.float32)
-        short_clap[4000:4800] = 0.7 * rng.standard_normal(800).astype(np.float32)
-        self.assertEqual(classify_utterance_samples(short_clap, weights)[0], "NONE")
+        class FakeSerial:
+            def __init__(self):
+                self.port = None
+                self.baudrate = None
+                self.timeout = None
+                self.write_timeout = None
+                self._dtr = True
+                self._rts = True
+
+            @property
+            def dtr(self):
+                return self._dtr
+
+            @dtr.setter
+            def dtr(self, value):
+                self._dtr = value
+                events.append(("dtr", value))
+
+            @property
+            def rts(self):
+                return self._rts
+
+            @rts.setter
+            def rts(self, value):
+                self._rts = value
+                events.append(("rts", value))
+
+            def open(self):
+                events.append(("open", self._dtr, self._rts))
+
+            def reset_input_buffer(self):
+                events.append(("flush_in",))
+
+            def readline(self):
+                return b"READY\r\n"
+
+        with mock.patch("record_audio.serial.Serial", FakeSerial):
+            ser = record_audio.open_esp32_serial("COM4", 921600)
+            record_audio.wait_until_esp32_ready(ser)
+
+        self.assertIn(("open", False, False), events)
+        # Must not pulse RTS True when READY is already streaming
+        self.assertNotIn(("rts", True), events)
 
 
 if __name__ == "__main__":

@@ -6,5 +6,10 @@
 .clangd
 compile_commands.json
 __pycache__/
+tools/
+kws_samples/
 *.wav
 *.old
+managed_components/
+
+My Voice/

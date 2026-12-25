@@ -227,13 +227,13 @@ def studio_denoise(
     noise: NoiseProfile | None = None,
     frame_length: int = 512,
     hop: int = 128,
-    floor_db: float = -30.0,
+    floor_db: float = -15.0,
 ) -> list[float]:
     """Flagship OM-LSA / Decision-Directed perceptual voice denoiser with MCRA noise tracking.
 
     Combines confirmed silence noise profiles with continuous minimum-statistics
-    tracking, frequency-dependent perceptual oversubtraction (stronger in low-rumble
-    and high-hiss MEMS regions, gentle across 180-3800 Hz voice formants), Speech
+    tracking, frequency-dependent perceptual oversubtraction (stronger in low
+    rumble, gentler above 3800 Hz where quiet consonants sit close to the hiss), Speech
     Presence Probability (SPP) log-gain weighting, and musical-noise island suppression.
     """
     if not samples:
@@ -255,7 +255,7 @@ def studio_denoise(
     high_mask = freqs > 3800.0
     if np.any(high_mask):
         ramp = np.clip((freqs[high_mask] - 3800.0) / max(1.0, (sample_rate * 0.5 - 3800.0)), 0.0, 1.0)
-        oversub[high_mask] = 1.75 + 1.35 * ramp  # Ramps up to 3.1x in upper MEMS hiss band
+        oversub[high_mask] = 1.75 - 0.45 * ramp  # Ease off so quiet "s"/"f" consonants survive
 
     eff_noise = noise_psd * oversub[None, :]
 

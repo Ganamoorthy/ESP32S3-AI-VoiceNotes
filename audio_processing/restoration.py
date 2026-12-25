@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from .biquad_filters import notch_filter
 
+# Must match DMA_FRAME_NUM and CAPTURE_SAMPLE_RATE in src/main.c.
+DMA_BUZZ_PERIOD = 511
+DMA_CAPTURE_RATE = 48000
+
 
 def declick_samples(
     samples: list[float],
@@ -162,6 +166,62 @@ def detect_tonal_interference_hz(
                 break
 
     return sorted(selected_hz)
+
+
+def remove_dma_buzz(
+    samples: list[float],
+    sample_rate: int,
+    period_capture_samples: int = DMA_BUZZ_PERIOD,
+    capture_rate: int = DMA_CAPTURE_RATE,
+) -> tuple[list[float], float]:
+    """Subtract the buzz that repeats once per ESP32 I2S DMA buffer (48000 / 511 = 93.9 Hz).
+
+    The period is known exactly, so averaging the recording at the same position
+    within every DMA buffer keeps the buzz and averages out voice and hiss. Loud
+    (speech) passages get little weight. Unlike a bank of notches, subtracting
+    that average leaves the voice at the same frequencies intact.
+
+    Returns (samples, removed_dbfs); removed_dbfs is -inf when no buzz was found.
+    """
+    if capture_rate % sample_rate != 0 or len(samples) < 2 * sample_rate:
+        return samples[:], float("-inf")
+    try:
+        import numpy as np
+    except ImportError:
+        return samples[:], float("-inf")
+
+    x = np.asarray(samples, dtype=np.float64)
+    step = capture_rate // sample_rate
+    positions = step * np.arange(len(x))
+    window = max(1, int(sample_rate * 0.030))
+    local_power = np.convolve(x * x, np.ones(window) / window, mode="same")
+    weights = 1.0 / (local_power + 1e-9)
+
+    def folded_spectrum(period: int):
+        phase = positions % period
+        total = np.bincount(phase, weights * x, period)
+        weight = np.maximum(np.bincount(phase, weights, period), 1e-12)
+        return np.fft.rfft(total / weight) / period
+
+    # Harmonics above the output Nyquist cannot exist in the decimated signal.
+    top = min(period_capture_samples // 2, int(0.47 * sample_rate * period_capture_samples / capture_rate))
+    spectrum = folded_spectrum(period_capture_samples)
+    power = np.abs(spectrum[1:top + 1]) ** 2
+
+    # Folding at nearby wrong periods shows what voice and hiss alone would leave.
+    decoys = np.array([
+        np.abs(folded_spectrum(period_capture_samples + offset)[1:top + 1]) ** 2
+        for offset in (-22, -16, -10, 10, 16, 22)
+    ])
+    if np.sum(power) < 4.0 * np.max(np.sum(decoys, axis=1)):
+        return samples[:], float("-inf")
+
+    kept = np.zeros_like(spectrum)
+    significant = power > 4.0 * np.mean(decoys, axis=0)
+    kept[1:top + 1] = np.where(significant, spectrum[1:top + 1], 0.0)
+    buzz = np.fft.irfft(kept * period_capture_samples, period_capture_samples)
+    removed_dbfs = 10.0 * np.log10(max(float(np.mean(buzz * buzz)), 1e-16))
+    return (x - buzz[positions % period_capture_samples]).tolist(), float(removed_dbfs)
 
 
 def remove_tonal_interference(

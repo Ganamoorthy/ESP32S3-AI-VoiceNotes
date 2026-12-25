@@ -22,9 +22,9 @@ def main() -> None:
     parser.add_argument("--ceiling-dbfs", type=float, default=-1.0)
     parser.add_argument(
         "--noise-reduction",
-        choices=("studio", "wiener", "spectral-gate", "none"),
-        default="studio",
-        help="Denoising algorithm (default: studio OM-LSA/Ephraim-Malah perceptual denoiser)",
+        choices=("auto", "ai", "studio", "wiener", "spectral-gate", "none"),
+        default="auto",
+        help="Denoising algorithm (default: auto = DeepFilterNet AI if installed in tools/, otherwise studio)",
     )
     parser.add_argument(
         "--no-adaptive-gain",
@@ -33,10 +33,22 @@ def main() -> None:
     )
     parser.add_argument("--adaptive-gain", action="store_true", help="Keep speech-referenced adaptive leveling enabled (default)")
     parser.add_argument("--no-declick", action="store_true", help="Disable I2S glitch/click repair")
+    parser.add_argument("--no-buzz-removal", action="store_true", help="Disable removal of the ESP32 DMA buffer buzz (93.9 Hz)")
+    parser.add_argument(
+        "--max-reduction-db",
+        type=float,
+        default=None,
+        help="Maximum noise reduction in dB for ai and studio; lower sounds more natural (default: 24 for ai, 15 for studio)",
+    )
     parser.add_argument("--no-hum-removal", action="store_true", help="Disable automatic 50/60 Hz & USB tonal EMI notch removal")
     parser.add_argument("--no-voice-eq", action="store_true", help="Disable vocal clarity EQ")
     parser.add_argument("--no-expander", action="store_true", help="Disable smooth inter-word downward noise gate")
-    parser.add_argument("--silence-threshold-dbfs", type=float, default=-45.0)
+    parser.add_argument(
+        "--silence-threshold-dbfs",
+        type=float,
+        default=None,
+        help="Fixed VAD silence threshold in dBFS (default: automatic adaptive noise-floor threshold)",
+    )
     parser.add_argument("--min-speech-ms", type=float, default=180.0)
     parser.add_argument("--hangover-ms", type=float, default=150.0)
     parser.add_argument("--analyze-only", action="store_true")
@@ -72,6 +84,8 @@ def main() -> None:
         min_speech_ms=args.min_speech_ms,
         hangover_ms=args.hangover_ms,
         declick_enabled=not args.no_declick,
+        buzz_removal_enabled=not args.no_buzz_removal,
+        max_reduction_db=args.max_reduction_db,
         hum_removal_enabled=not args.no_hum_removal,
         voice_eq_enabled=not args.no_voice_eq,
         expander_enabled=not args.no_expander,
